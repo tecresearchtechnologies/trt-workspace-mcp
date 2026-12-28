@@ -1,0 +1,15 @@
+#!/usr/bin/env bash
+set -euo pipefail
+archive="${1:?release archive required}"
+base=/opt/trt-workspace-mcp
+release="$(date -u +%Y%m%dT%H%M%SZ)"
+mkdir -p "$base/releases/$release"
+tar -xzf "$archive" -C "$base/releases/$release"
+cd "$base/releases/$release"
+npm ci --omit=dev
+previous="$(readlink "$base/current" 2>/dev/null || true)"
+ln -sfn "$base/releases/$release" "$base/current"
+if ! systemctl restart trt-workspace-mcp.service; then
+  if [[ -n "$previous" ]]; then ln -sfn "$previous" "$base/current"; systemctl restart trt-workspace-mcp.service; fi
+  exit 1
+fi
