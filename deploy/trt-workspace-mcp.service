@@ -1,0 +1,19 @@
+[Unit]
+Description=TRT Workspace MCP Server
+After=network.target
+[Service]
+Type=simple
+User=trt-mcp
+Group=trt-mcp
+WorkingDirectory=/opt/trt-workspace-mcp/current
+EnvironmentFile=/etc/trt-workspace-mcp.env
+ExecStart=/usr/bin/node /opt/trt-workspace-mcp/current/dist/index.js
+Restart=on-failure
+RestartSec=5
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectSystem=strict
+ProtectHome=true
+ReadWritePaths=/srv/trt-workspaces /var/lib/trt-workspace-mcp
+[Install]
+WantedBy=multi-user.target
