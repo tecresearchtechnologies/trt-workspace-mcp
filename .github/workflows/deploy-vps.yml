@@ -3,7 +3,7 @@ on:
   workflow_dispatch:
     inputs:
       target:
-        description: Protected VPS environment
+        description: Protected GitHub Environment and VPS target
         required: true
         type: choice
         options: [vps-1, vps-2, vps-3]
@@ -14,6 +14,7 @@ concurrency:
   cancel-in-progress: false
 jobs:
   build:
+    if: github.ref == 'refs/heads/main'
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
@@ -21,15 +22,27 @@ jobs:
         with:
           node-version: 22
           cache: npm
-      - run: npm install
+      - run: npm ci
       - run: npm run typecheck
+      - run: npm run lint
+      - run: npm test
       - run: npm run build
-      - run: tar -czf release.tgz dist package.json package-lock.json
+      - name: Package immutable release
+        env:
+          RELEASE_ID: ${{ github.sha }}-${{ github.run_id }}-${{ github.run_attempt }}
+        run: |
+          set -euo pipefail
+          mkdir -p release
+          cp -a dist package.json package-lock.json release/
+          tar -czf "trt-workspace-mcp-${RELEASE_ID}.tgz" -C release .
       - uses: actions/upload-artifact@v4
         with:
-          name: trt-workspace-mcp-release
-          path: release.tgz
+          name: trt-workspace-mcp-${{ github.sha }}-${{ github.run_id }}-${{ github.run_attempt }}
+          path: trt-workspace-mcp-${{ github.sha }}-${{ github.run_id }}-${{ github.run_attempt }}.tgz
+          if-no-files-found: error
+          retention-days: 30
   deploy:
+    if: github.ref == 'refs/heads/main'
     needs: build
     runs-on: ubuntu-latest
     environment: ${{ inputs.target }}
@@ -37,8 +50,8 @@ jobs:
       - uses: actions/checkout@v4
       - uses: actions/download-artifact@v4
         with:
-          name: trt-workspace-mcp-release
-      - name: Upload and restart
+          name: trt-workspace-mcp-${{ github.sha }}-${{ github.run_id }}-${{ github.run_attempt }}
+      - name: Upload, deploy, and verify
         env:
           VPS_HOST: ${{ secrets.VPS_HOST }}
           VPS_USER: ${{ secrets.VPS_USER }}
@@ -46,6 +59,8 @@ jobs:
           VPS_KNOWN_HOSTS: ${{ secrets.VPS_KNOWN_HOSTS }}
           VPS_PORT: ${{ vars.VPS_PORT }}
           HEALTH_URL: ${{ vars.HEALTH_URL }}
+          RELEASE_ID: ${{ github.sha }}-${{ github.run_id }}-${{ github.run_attempt }}
+          DEPLOY_TARGET: ${{ inputs.target }}
         run: |
           set -euo pipefail
           test -n "$VPS_HOST" && test -n "$VPS_USER" && test -n "$VPS_SSH_KEY" && test -n "$VPS_KNOWN_HOSTS"
@@ -54,11 +69,18 @@ jobs:
           chmod 600 ~/.ssh/id_ed25519
           printf '%s\n' "$VPS_KNOWN_HOSTS" > ~/.ssh/known_hosts
           chmod 600 ~/.ssh/known_hosts
+          trap 'rm -f ~/.ssh/id_ed25519' EXIT
           port="${VPS_PORT:-22}"
-          scp -P "$port" -o StrictHostKeyChecking=yes release.tgz "$VPS_USER@$VPS_HOST:/tmp/trt-workspace-mcp-release.tgz"
-          ssh -p "$port" -o StrictHostKeyChecking=yes "$VPS_USER@$VPS_HOST" 'sudo /usr/local/sbin/trt-workspace-mcp-deploy /tmp/trt-workspace-mcp-release.tgz'
-          for i in $(seq 1 30); do
-            if curl --fail --silent "$HEALTH_URL" >/dev/null; then exit 0; fi
-            sleep 2
-          done
-          echo "Health check failed"; exit 1
+          archive="trt-workspace-mcp-${RELEASE_ID}.tgz"
+          remote_archive="/tmp/${archive}"
+          scp -P "$port" -o StrictHostKeyChecking=yes "$archive" "$VPS_USER@$VPS_HOST:$remote_archive"
+          ssh -p "$port" -o StrictHostKeyChecking=yes "$VPS_USER@$VPS_HOST" \
+            "sudo /usr/local/sbin/trt-workspace-mcp-deploy '$remote_archive' '$RELEASE_ID'"
+          curl --fail --silent --show-error --max-time 10 "$HEALTH_URL"
+          {
+            echo "## Deployment result"
+            echo "- Target: \`${DEPLOY_TARGET}\`"
+            echo "- Commit: \`${GITHUB_SHA}\`"
+            echo "- Release: \`${RELEASE_ID}\`"
+            echo "- Health check: passed"
+          } >> "$GITHUB_STEP_SUMMARY"

@@ -1,15 +1,53 @@
 #!/usr/bin/env bash
 set -euo pipefail
+
 archive="${1:?release archive required}"
+release_id="${2:?immutable release identifier required}"
 base=/opt/trt-workspace-mcp
-release="$(date -u +%Y%m%dT%H%M%SZ)"
-mkdir -p "$base/releases/$release"
-tar -xzf "$archive" -C "$base/releases/$release"
-cd "$base/releases/$release"
-npm ci --omit=dev
+health_check=/usr/local/sbin/trt-workspace-mcp-health
+
+[[ "${EUID}" -eq 0 ]] || { echo "Must run as root." >&2; exit 1; }
+[[ "$archive" == /tmp/trt-workspace-mcp-*.tgz && -f "$archive" && ! -L "$archive" ]] || { echo "Invalid release archive path." >&2; exit 1; }
+[[ "$release_id" =~ ^[a-f0-9]{40,64}-[0-9]+-[0-9]+$ ]] || { echo "Invalid release identifier." >&2; exit 1; }
+release="$base/releases/$release_id"
+[[ ! -e "$release" ]] || { echo "Release already exists; release directories are immutable." >&2; exit 1; }
+staging="$base/releases/.staging-$release_id"
+[[ ! -e "$staging" ]] || { echo "Staging directory already exists; inspect it before retrying." >&2; exit 1; }
+
+tar -tzf "$archive" >/dev/null
+
+while IFS= read -r entry; do
+  [[ "$entry" != /* && "$entry" != .. && "$entry" != ../* && "$entry" != */../* && "$entry" != */.. ]] || { echo "Unsafe path in release archive." >&2; exit 1; }
+done < <(tar -tzf "$archive")
+
+install -d -o root -g trt-mcp -m 0750 "$staging"
+trap 'if [[ -d "$staging" ]]; then rm -r -- "$staging"; fi' EXIT
+tar -xzf "$archive" -C "$staging"
+chown -R root:trt-mcp "$staging"
+chmod -R u=rwX,g=rX,o= "$staging"
+(cd "$staging" && npm ci --omit=dev)
+mv "$staging" "$release"
+
 previous="$(readlink "$base/current" 2>/dev/null || true)"
-ln -sfn "$base/releases/$release" "$base/current"
-if ! systemctl restart trt-workspace-mcp.service; then
-  if [[ -n "$previous" ]]; then ln -sfn "$previous" "$base/current"; systemctl restart trt-workspace-mcp.service; fi
+if [[ -n "$previous" ]]; then
+  [[ "$previous" == "$base"/releases/* && -d "$previous" ]] || { echo "Current release pointer is invalid." >&2; exit 1; }
+  ln -sfn "$previous" "$base/previous.new"
+  mv -Tf "$base/previous.new" "$base/previous"
+fi
+
+ln -s "$release" "$base/current.new"
+mv -Tf "$base/current.new" "$base/current"
+if ! systemctl restart trt-workspace-mcp.service || ! "$health_check"; then
+  echo "Deployment health check failed; restoring previous release." >&2
+  if [[ -n "$previous" ]]; then
+    ln -sfn "$previous" "$base/current.rollback"
+    mv -Tf "$base/current.rollback" "$base/current"
+    systemctl restart trt-workspace-mcp.service || true
+    "$health_check" || true
+  else
+    systemctl stop trt-workspace-mcp.service || true
+  fi
   exit 1
 fi
+
+echo "Deployed release $release_id"

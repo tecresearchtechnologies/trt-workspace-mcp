@@ -1,19 +1,28 @@
 [Unit]
 Description=TRT Workspace MCP Server
 After=network.target
+Wants=network-online.target
 [Service]
 Type=simple
 User=trt-mcp
 Group=trt-mcp
 WorkingDirectory=/opt/trt-workspace-mcp/current
 EnvironmentFile=/etc/trt-workspace-mcp.env
+ExecStartPre=/usr/local/sbin/trt-workspace-mcp-env-check
 ExecStart=/usr/bin/node /opt/trt-workspace-mcp/current/dist/index.js
 Restart=on-failure
 RestartSec=5
+UMask=0077
+KillSignal=SIGINT
+TimeoutStopSec=30
 NoNewPrivileges=true
 PrivateTmp=true
 ProtectSystem=strict
 ProtectHome=true
+ProtectKernelTunables=true
+ProtectKernelModules=true
+ProtectControlGroups=true
+RestrictSUIDSGID=true
 ReadWritePaths=/srv/trt-workspaces /var/lib/trt-workspace-mcp
 [Install]
 WantedBy=multi-user.target
