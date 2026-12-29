@@ -18,6 +18,7 @@ services:
         limits:
           cpus: "1.0"
           memory: 512M
+          pids: 128
     env_file:
       - ${TRT_MCP_ENV_FILE:?Set TRT_MCP_ENV_FILE to the protected application environment file}
     environment:
