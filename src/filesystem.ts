@@ -90,6 +90,54 @@ export class WorkspaceFilesystem {
     throw new Error("Path is outside configured workspace roots");
   }
 
+  private async assertWriteAllowed(target: string): Promise<void> {
+    await this.assertRootAllowed(target, this.config.workspaceWriteRoots, "Writes");
+  }
+
+  private async assertRootAllowed(target: string, allowedRoots: string[], capability: string): Promise<void> {
+    const canonicalTarget = await this.resolve(target, true);
+    const roots = await Promise.all(allowedRoots.map(async (root) => {
+      try {
+        return await fs.realpath(root);
+      } catch {
+        throw new Error(`A configured workspace ${capability.toLowerCase()} root does not exist or cannot be accessed`);
+      }
+    }));
+    if (!roots.some((root) => inside(root, canonicalTarget))) {
+      throw new Error(capability === "Writes"
+        ? "Writes are not authorized for this workspace root"
+        : "Deletion is not authorized for this workspace root");
+    }
+  }
+
+  private async resolveWithoutSymlinks(input: string): Promise<string> {
+    if (!input || input.includes("\0")) throw new Error("Invalid filesystem path");
+    const roots = await this.canonicalRoots();
+    const candidates = path.isAbsolute(input)
+      ? [path.resolve(input)]
+      : roots.map((root) => path.resolve(root, input));
+    for (const candidate of candidates) {
+      const root = roots.find((allowed) => inside(allowed, candidate));
+      if (!root) continue;
+      let current = root;
+      const relative = path.relative(root, candidate);
+      for (const part of relative ? relative.split(path.sep) : []) {
+        current = path.join(current, part);
+        let info;
+        try {
+          info = await fs.lstat(current);
+        } catch {
+          throw new Error("Path does not exist or cannot be accessed");
+        }
+        if (info.isSymbolicLink()) throw new Error("Deleting symlinks or paths containing symlinks is not permitted");
+      }
+      const canonical = await fs.realpath(candidate);
+      if (!inside(root, canonical)) throw new Error("Path resolves outside the configured workspaces");
+      return candidate;
+    }
+    throw new Error("Path is outside configured workspace roots");
+  }
+
   async list(input: string): Promise<FileEntry[]> {
     const directory = await this.resolve(input);
     const entries = await filesystemOperation(() => fs.readdir(directory, { withFileTypes: true }), "Unable to list the configured workspace directory");
@@ -108,6 +156,7 @@ export class WorkspaceFilesystem {
 
   async write(input: string, content: string): Promise<number> {
     const file = await this.resolve(input, true);
+    await this.assertWriteAllowed(file);
     const bytes = Buffer.byteLength(content);
     if (bytes > this.config.maxFileBytes) throw new Error("Content exceeds the configured file size limit");
     const parent = await this.resolve(path.dirname(file), true);
@@ -119,6 +168,7 @@ export class WorkspaceFilesystem {
 
   async createDirectory(input: string): Promise<void> {
     const target = await this.resolve(input, true);
+    await this.assertWriteAllowed(target);
     await filesystemOperation(() => fs.mkdir(target, { recursive: true }), "Unable to create the configured workspace directory");
     await this.resolve(target);
   }
@@ -126,6 +176,8 @@ export class WorkspaceFilesystem {
   async move(source: string, destination: string): Promise<void> {
     const from = await this.resolve(source);
     const to = await this.resolve(destination, true);
+    await this.assertWriteAllowed(from);
+    await this.assertWriteAllowed(to);
     try {
       await fs.lstat(to);
       throw new Error("Destination already exists; refusing to overwrite");
@@ -135,6 +187,14 @@ export class WorkspaceFilesystem {
     }
     await this.resolve(path.dirname(to));
     await filesystemOperation(() => fs.rename(from, to), "Unable to move the workspace item");
+  }
+
+  async delete(input: string): Promise<void> {
+    const target = await this.resolveWithoutSymlinks(input);
+    await this.assertRootAllowed(target, this.config.workspaceDeleteRoots, "Deletion");
+    const info = await fs.lstat(target);
+    if (!info.isFile()) throw new Error("Deletion is limited to regular files; directories and special files are not removed");
+    await filesystemOperation(() => fs.unlink(target), "Unable to delete the configured workspace file");
   }
 
   async search(input: string, query: string, maxResults: number): Promise<SearchResult> {

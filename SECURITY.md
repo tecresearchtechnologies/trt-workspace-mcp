@@ -1,30 +1,37 @@
 # Security
 
-## Safe defaults
+Developed by **Brijesh Nishad | Full Stack Engineer**.
 
-- Filesystem, Git mutations, Git pushes, and GitHub writes are disabled unless their separate configuration flags are enabled.
-- Filesystem/Git roots are explicit configuration. Filesystem paths are resolved against canonical roots and symlink targets outside roots are rejected. File I/O is size-limited.
-- Git commands use `execFile` argument arrays without shell interpolation. Staging requires explicit relative paths; commit never stages; pull is fast-forward-only and clean-tree-only; push cannot force.
-- GitHub credentials are read from `GITHUB_TOKEN`; requests use HTTPS; credentials and request bodies are not written to logs.
-- HTTP binds to loopback only, requires a 32-character bearer token, checks supplied origins, bounds request size, and keeps health output minimal. Use a TLS reverse proxy.
-- Mutation policy is enforced in tool handlers and requires a separate `approved: true` per operation.
+## Safe defaults and permission boundaries
+
+- Filesystem writes, Git mutations, Git push, and GitHub writes default to disabled. A mutating call requires its matching server-side flag and `approved: true`.
+- Workspace read roots, Git roots, filesystem-write roots, Git-mutation roots, and Git-push roots are separately configurable. Mutation roots must be contained within read roots. Setup leaves every mutation allowlist empty.
+- Filesystem paths are resolved against canonical roots; traversal and symlink escapes are rejected. File reads and writes are size-limited.
+- Git commands use `execFile` argument arrays without shell interpolation. Staging requires selected relative paths; commit never stages; pull is fast-forward-only and requires a clean tree; push cannot force and requires the expected HEAD.
+- GitHub credentials are read from `GITHUB_TOKEN`; they are not persisted by setup or written to audit logs.
+- Remote HTTP binds to loopback by default, requires a 32-character bearer token, validates supplied Origins against an exact allowlist, bounds request size, and keeps health output minimal.
+- Docker runs non-root, drops capabilities, uses a read-only root filesystem and workspace mount, binds the host port only to loopback, and does not mount the Docker socket.
+
+An `approved: true` argument is a caller acknowledgement, not proof of human consent. Configure clients to show meaningful confirmation for every mutating tool; keep mutations disabled when that cannot be assured.
 
 ## Important limitations
 
-The HTTP bearer token is a single shared credential, not multi-user authentication. Do not expose this service to multiple untrusted users. There is no OAuth login, user identity mapping, per-user root isolation, or native MCP elicitation/user-approval negotiation; the approval parameter is a caller acknowledgement, not cryptographic proof of human consent. Keep mutation flags disabled unless the client enforces confirmation and the operator trusts every caller.
+The HTTP bearer token is a single shared principal, not multi-user authentication. Every token holder sees the same configured roots and permissions. OAuth, user identity mapping, per-user workspace isolation, and token exchange are not implemented. Do not expose this service to multiple untrusted users.
 
-GitHub workflow logs may contain accidentally exposed application secrets. They are returned only to an authenticated caller with GitHub Actions log access and are not written to server logs; GitHub's masking is not a substitute for reviewing log contents.
+Filesystem canonical-path checks run immediately before operations, but Node path APIs cannot guarantee race-free `openat`-style traversal for every operation. Do not give untrusted local users write access to workspace parent directories while the service runs. Use isolated service instances and OS permissions in hostile multi-user environments.
 
-Filesystem canonical-path checks are performed immediately before operations but Node's path APIs do not provide race-free `openat`-style traversal for every operation. Do not give untrusted local users write access to workspace parent directories while the service runs. For hostile multi-user environments, run isolated service instances with OS-level per-user filesystem permissions.
+GitHub token permissions are ultimately enforced by GitHub. Use a fine-grained token restricted to only the required repositories and permissions, rotate it, and supply it through the server process environment or an external protected file. GitHub workflow logs may contain secrets that were already exposed by the workflow; inspect them before returning logs to a client.
 
-GitHub token permissions are ultimately enforced by GitHub. Use a fine-grained token with only the required repositories and permissions, rotate it, and keep it in the service environment file with restricted permissions. API error details are limited to status, a short GitHub message, and request ID.
+The HTTP implementation requires `Content-Length` and rejects MCP request bodies larger than 1 MiB. `Origin` validation is a browser CSRF control, not authentication. `/healthz` is unauthenticated and returns only service status.
 
-The HTTP implementation requires `Content-Length`; ensure the reverse proxy also applies a request-body limit. `Origin` is a browser CSRF defense, not authentication.
+## Deployment requirements
 
-## Deployment
+The single manual deployment workflow uses pinned SSH host keys, a `production` GitHub Environment, immutable image digests, external environment configuration, a dedicated Nginx site, and rollback. Configure required reviewers in GitHub settings and verify them before using the workflow; a YAML Environment reference alone does not enforce approval. DNS, TLS certificates, and host firewall changes are operator prerequisites and are not automated.
 
-The manual deployment workflow targets one GitHub Environment per run. Set required reviewers for production environments, use pinned host fingerprints (`VPS_KNOWN_HOSTS`), store SSH keys only in environment secrets, restrict the deploy account's sudo rule to the deployment helper, and never reuse these assets for unrelated production services. The repository does not bootstrap or deploy to a VPS automatically.
+## Future multi-user architecture
+
+Multi-user support requires a separately designed and tested identity layer: OAuth/OIDC issuer and audience validation; short-lived identity-bound tokens; server-owned principal-to-workspace mapping; per-user roots, credentials, permissions, and audit; session binding; revocation; and cross-tenant adversarial tests. Paths or GitHub credentials must never be selected from untrusted client-supplied identity data. This is a future architecture, not a feature of this release.
 
 ## Reporting
 
-Do not open public issues for unpatched vulnerabilities. Report suspected security problems privately to the repository maintainers with reproduction details that avoid real credentials or user data.
+Report suspected security problems through the repository's private security reporting channel. Do not include real credentials, private keys, production data, or exploitable details in public issues.

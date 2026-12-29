@@ -1,71 +1,75 @@
 # MCP tool reference
 
-All tools return MCP text content containing JSON or text. Paths/repositories are validated by the server, not trusted from tool arguments. Read tools fail explicitly when inputs are missing, inaccessible, outside configured roots, or unsupported. GitHub failures include HTTP status, a bounded API message, rate-limit timing when available, and request ID; credentials are redacted. Mutating tools require the listed environment permission **and** `approved: true`.
+All mutating tools require the corresponding permission setting and `approved: true`. Filesystem and Git operations are constrained to configured roots; GitHub operations also require token scopes that authorize the request. The default permission profile is read-only.
 
 ## Filesystem
 
-| Tool | Arguments | Output | Permission / common failures |
-|---|---|---|---|
-| `filesystem_list_directory` | `path` (default `.`) | Name/type entries | Read-only; path/root errors |
-| `filesystem_read_file` | `path` | UTF-8 text | Read-only; non-file, encoding/read, or size limit |
-| `filesystem_read_multiple_files` | `paths` (1–50) | Path/content array | Read-only; any invalid/read failure fails the call |
-| `filesystem_write_file` | `path`, `content`, `approved` | Written flag/byte count | `TRT_ENABLE_WORKSPACE_WRITES`; root, size, or permission failure |
-| `filesystem_create_directory` | `path`, `approved` | Created flag | Workspace-write permission |
-| `filesystem_move` | `source`, `destination`, `approved` | Moved flag | Workspace-write; refuses existing destination |
-| `filesystem_search` | `path`, `query`, `max_results` (default 100, max 500) | Matches with relative path, line number/text, scanned count, skipped large files, truncation flag | Read-only; skips symlinks, files over file limit, and caps total scan at 32 MiB |
-| `filesystem_get_metadata` | `path` | Input path, size, file/directory flags, created/modified times, mode | Read-only |
-| `filesystem_edit_file` | `path`, `old_text`, `new_text`, `approved` | Edited flag | Workspace-write; requires exactly one non-empty match and file within limits |
+| Tool | Arguments | Effect and authorization |
+|---|---|---|
+| `filesystem_list` | `path` (default `.`) | List workspace directory entries; read-only. |
+| `filesystem_read` | `path` | Read a UTF-8 file under the configured size limit; read-only. |
+| `filesystem_read_multiple_files` | `paths` (1–50) | Read several files; the call fails if any path is invalid. |
+| `filesystem_write` | `path`, `content`, `approved` | Create or replace a file; requires `TRT_ENABLE_WORKSPACE_WRITES=true` and a configured write root. |
+| `filesystem_edit` | `path`, `old_text`, `new_text`, `approved` | Replace exactly one non-empty matching string; requires workspace-write permission and an allowed write root. |
+| `filesystem_create_directory` | `path`, `approved` | Create directories; requires workspace-write permission and an allowed write root. |
+| `filesystem_move` | `source`, `destination`, `approved` | Move or rename without overwriting; both paths must be in allowed write roots. |
+| `filesystem_delete` | `path`, `approved` | Permanently delete one regular file only; requires `TRT_ENABLE_FILESYSTEM_DELETE=true` and a configured delete root. Directories, symlinks, and paths containing symlinks are refused. |
+| `filesystem_search` | `path`, `query`, `max_results` (default 100, max 500) | Search text while skipping symlinks and enforcing file/scan limits. |
+| `filesystem_stat` | `path` | Get basic file metadata; read-only. |
 
-File access is confined to `TRT_WORKSPACE_ROOTS`; configured roots must exist. The server follows only paths whose canonical target remains under a root. Search never traverses symlinks.
+All filesystem tools are confined to `TRT_WORKSPACE_ROOTS`. Additional write and delete roots must be subsets of those roots.
 
 ## Git
 
-`repository` must resolve to a repository under `TRT_GIT_ROOTS`.
+`repository` must resolve beneath `TRT_GIT_ROOTS`. Mutation tools also require explicit root allowlists. Commands execute without a shell; staging requires selected repository-relative paths and never stages all files implicitly.
 
-| Tool | Arguments | Output | Permission / common failures |
-|---|---|---|---|
-| `git_status` | `repository` | Short branch/status text | Read-only |
-| `git_diff` | `repository`, `staged` (default false) | Diff text | Read-only |
-| `git_log` | `repository`, `limit` (default 10, max 100) | One-line commits | Read-only |
-| `git_list_branches` | `repository` | Local/remote branches | Read-only |
-| `git_create_branch` | `repository`, `branch`, `switch_to` (default false), `approved` | Git result | Git-mutation permission; invalid/existing branch or dirty-tree errors |
-| `git_switch_branch` | `repository`, `branch`, `approved` | Git result | Git-mutation permission; Git refuses overwritten local changes |
-| `git_stage_files` | `repository`, explicit `files`, `approved` | Status | Git-mutation permission; rejects absolute/traversal paths and directory staging |
-| `git_unstage_files` | `repository`, explicit `files`, `approved` | Status | Git-mutation permission; index-only operation, worktree retained |
-| `git_staged_change_hash` | `repository` | SHA-256 of binary staged diff | Read-only; inspect `git_diff(staged=true)` before commit |
-| `git_commit` | `repository`, `message`, `expected_staged_hash`, `approved` | Commit output | Git-mutation permission; fails if the staged diff hash changed; does not stage |
-| `git_repository_info` | `repository` | Root, branch, HEAD, remotes | Read-only |
-| `git_changed_files` | `repository` | Status lines | Read-only |
-| `git_fetch` | `repository`, `remote` (default `origin`), `approved` | Fetch output | Git-mutation permission |
-| `git_pull` | `repository`, `remote`, `branch`, `approved` | Pull output | Git-mutation permission; refuses dirty worktree and non-fast-forward |
-| `git_push` | `repository`, `remote`, `branch`, `expected_head`, `approved` | Push output | `TRT_ENABLE_GIT_PUSH`; compares HEAD before non-force push |
-
-Git commands use argument arrays without a shell. Failure details are intentionally generic to avoid leaking host paths or command environments.
+| Tool | Arguments | Effect and authorization |
+|---|---|---|
+| `git_status` | `repository` | Read status. |
+| `git_diff` | `repository`, `staged` (default false) | Read a staged or unstaged diff. |
+| `git_log` | `repository`, `limit` (default 10, max 100) | Read recent commits. |
+| `git_branch_list` | `repository` | List local and remote branches. |
+| `git_branch_create` | `repository`, `branch`, `switch_to`, `approved` | Create a branch; requires Git-mutation permission and an allowed mutation root. |
+| `git_switch_branch` | `repository`, `branch`, `approved` | Switch branches; Git refuses to overwrite local changes. |
+| `git_stage` | `repository`, explicit `files`, `approved` | Stage only selected paths; requires Git-mutation permission. |
+| `git_unstage` | `repository`, explicit `files`, `approved` | Unstage selected paths while retaining worktree contents. |
+| `git_staged_change_hash` | `repository` | Return a SHA-256 hash for the staged diff to review before commit. |
+| `git_commit` | `repository`, `message`, `expected_staged_hash`, `approved` | Commit staged changes only if the reviewed diff hash still matches. |
+| `git_repository_info` | `repository` | Read root, branch, HEAD, and redacted remotes. |
+| `git_changed_files` | `repository` | Read changed paths. |
+| `git_fetch` | `repository`, `remote`, `approved` | Fetch refs; requires Git-mutation permission. |
+| `git_pull` | `repository`, `remote`, `branch`, `approved` | Fast-forward only with a clean worktree. |
+| `git_push` | `repository`, `remote`, `branch`, `expected_head`, `approved` | Non-force push only after confirming HEAD; requires Git-mutation and Git-push permission plus an allowed push root. |
 
 ## GitHub
 
-Unless specified, `owner` defaults to `GITHUB_OWNER`; `repository` is required. `GITHUB_TOKEN` must be set. GitHub's token/repository policy must independently permit each action.
+`owner` defaults to `GITHUB_OWNER`; repository operations require `repository`. Set `GITHUB_TOKEN` in the server environment and grant only the scopes needed. Write operations require `TRT_ENABLE_GITHUB_WRITES=true` and `approved: true`; GitHub enforces the token's own permissions.
 
-| Tool | Arguments | Output | Permission / common failures |
-|---|---|---|---|
-| `github_list_repositories` | `owner` (optional) | Repository API results | Read-only |
-| `github_get_repository` | `owner`, `repository` | Repository metadata | Read-only |
-| `github_create_repository` | `owner` (empty means authenticated user), `name`, `description`, `private` (default true), `approved` | Created repository | GitHub-write permission and account/org create-repo access |
-| `github_read_file` | `owner`, `repository`, `path`, optional `ref` | File metadata and UTF-8/base64 contents | Read-only; 1 MiB file limit |
-| `github_list_contents` | `owner`, `repository`, `path` (default empty), optional `ref` | Contents entries | Read-only |
-| `github_get_commit` | `owner`, `repository`, `sha` | Commit metadata/message/file summary | Read-only |
-| `github_list_branches` | `owner`, `repository` | Branch list | Read-only |
-| `github_write_file` | `owner`, `repository`, `path`, `message`, `content`, `branch`, optional `sha`, `approved` | Commit/content response | GitHub-write; update requires current blob SHA |
-| `github_create_branch` | `owner`, `repository`, `branch`, `from_branch` (default `main`), `approved` | Ref response | GitHub-write; base ref must exist |
-| `github_create_pull_request` | `owner`, `repository`, `title`, `head`, `base`, `body`, `approved` | Pull request | GitHub-write |
-| `github_get_pull_request` | `owner`, `repository`, positive `number` | Pull request details | Read-only |
-| `github_review_pull_request` | `owner`, `repository`, positive `number`, `event` (`APPROVE`, `COMMENT`, `REQUEST_CHANGES`), `body`, `approved` | Review response | GitHub-write; GitHub review permissions apply |
-| `github_list_issues` | `owner`, `repository`, `state` (`open`, `closed`, `all`) | Issue results | Read-only |
-| `github_create_issue` | `owner`, `repository`, `title`, `body`, `approved` | Issue response | GitHub-write |
-| `github_update_issue` | `owner`, `repository`, positive `number`, optional `title`, `body`, `state`, `approved` | Issue response | GitHub-write |
-| `github_workflow_runs` | `owner`, `repository` | Recent workflow runs | Actions read access |
-| `github_workflow_logs` | `owner`, `repository`, positive `run_id` | Bounded extracted text logs | Actions log read access; archive size/extraction limit |
-| `github_list_releases` | `owner`, `repository` | Releases | Read-only |
-| `github_list_tags` | `owner`, `repository` | Tags | Read-only |
+| Tool | Arguments | Effect and authorization |
+|---|---|---|
+| `github_get_user` | none | Read authenticated account details. |
+| `github_list_repositories` | optional `owner` | List repositories visible to the token. |
+| `github_get_repository` | `owner`, `repository` | Read repository metadata. |
+| `github_create_repository` | `owner`, `name`, `description`, `private`, `approved` | Create a repository; GitHub-write permission. |
+| `github_get_file` | `owner`, `repository`, `path`, optional `ref` | Read repository file content/metadata (1 MiB limit). |
+| `github_list_contents` | `owner`, `repository`, optional `path`, `ref` | List repository contents. |
+| `github_get_commit` | `owner`, `repository`, `sha` | Read commit details. |
+| `github_list_branches` | `owner`, `repository` | List branches. |
+| `github_create_or_update_file` | `owner`, `repository`, `path`, `message`, `content`, `branch`, optional `sha`, `approved` | Write a repository file; updates require the current blob SHA. |
+| `github_create_branch` | `owner`, `repository`, `branch`, `from_branch`, `approved` | Create a branch. |
+| `github_list_pull_requests` | `owner`, `repository`, `state` | List pull requests (`open`, `closed`, or `all`). |
+| `github_get_pull_request` | `owner`, `repository`, positive `number` | Read pull request details. |
+| `github_create_pull_request` | `owner`, `repository`, `title`, `head`, `base`, `body`, `approved` | Create a pull request. |
+| `github_merge_pull_request` | `owner`, `repository`, `number`, `merge_method`, optional commit fields, `approved` | Merge with GitHub confirmation; GitHub-write permission. |
+| `github_review_pull_request` | `owner`, `repository`, `number`, `event`, `body`, `approved` | Submit a review. |
+| `github_list_issues` | `owner`, `repository`, `state` | List issues by state. |
+| `github_create_issue` | `owner`, `repository`, `title`, `body`, `approved` | Create an issue. |
+| `github_update_issue` | `owner`, `repository`, `number`, optional `title`, `body`, `state`, `approved` | Update an issue. |
+| `github_list_workflows` | `owner`, `repository` | List configured Actions workflows. |
+| `github_get_workflow_runs` | `owner`, `repository` | List recent workflow runs. |
+| `github_workflow_logs` | `owner`, `repository`, positive `run_id` | Read bounded workflow log text where token permissions allow. |
+| `github_list_releases` | `owner`, `repository` | List releases. |
+| `github_create_release` | `owner`, `repository`, `tag_name`, `name`, `body`, `target_commitish`, `draft`, `prerelease`, `approved` | Create a release; GitHub-write permission. |
+| `github_list_tags` | `owner`, `repository` | List tags. |
 
-The server does not expose a GitHub pull-request merge tool or workflow-dispatch/deployment MCP tool.
+The server does not expose a workflow-dispatch or deployment tool.

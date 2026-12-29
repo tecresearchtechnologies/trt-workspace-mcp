@@ -1,0 +1,171 @@
+name: Validate and publish versioned release
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+    inputs:
+      version:
+        description: "Existing annotated version tag, without the v prefix (for example 1.2.3)"
+        required: true
+        type: string
+      publish_npm:
+        description: Publish the tested npm package (explicit authorization)
+        required: true
+        default: false
+        type: boolean
+      publish_ghcr:
+        description: Publish the tested container to GHCR (explicit authorization)
+        required: true
+        default: false
+        type: boolean
+      publish_latest:
+        description: Also update the optional GHCR latest convenience tag
+        required: true
+        default: false
+        type: boolean
+
+permissions:
+  contents: read
+
+jobs:
+  validate-and-release:
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      packages: write
+      id-token: write
+    env:
+      RELEASE_VERSION: ${{ github.event_name == 'push' && github.ref_name || inputs.version }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+          cache: npm
+          registry-url: https://registry.npmjs.org
+      - name: Verify approved annotated version tag
+        run: |
+          set -euo pipefail
+          [[ "$RELEASE_VERSION" =~ ^(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)(-[0-9A-Za-z.-]+)?$ ]]
+          tag="v$RELEASE_VERSION"
+          [[ "$GITHUB_REF" == "refs/tags/$tag" ]]
+          [[ "$(node -p "require('./package.json').version")" == "$RELEASE_VERSION" ]]
+          git fetch --no-tags origin +refs/heads/main:refs/remotes/origin/main
+          [[ "$(git cat-file -t "refs/tags/$tag")" == "tag" ]]
+          tag_commit="$(git rev-parse "refs/tags/$tag^{commit}")"
+          [[ "$tag_commit" == "$GITHUB_SHA" ]]
+          git merge-base --is-ancestor "$tag_commit" origin/main
+      - run: npm ci
+      - run: npm run typecheck
+      - run: npm run lint
+      - run: npm test
+      - run: npm run build
+      - run: npm audit --audit-level=high
+      - name: Validate npm package contents
+        run: npm pack --dry-run
+      - uses: docker/setup-buildx-action@v3
+      - name: Build release image for scan
+        run: |
+          set -euo pipefail
+          image="ghcr.io/${GITHUB_REPOSITORY,,}"
+          docker build --pull --tag "$image:$GITHUB_SHA" .
+      - name: Scan release image
+        uses: aquasecurity/trivy-action@0.28.0
+        with:
+          image-ref: ghcr.io/${{ github.repository }}:${{ github.sha }}
+          format: table
+          exit-code: "1"
+          ignore-unfixed: true
+          vuln-type: os,library
+          severity: CRITICAL,HIGH
+      - name: Reject duplicate immutable distribution versions
+        if: ${{ github.event_name == 'workflow_dispatch' && (inputs.publish_npm || inputs.publish_ghcr) }}
+        env:
+          GHCR_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+          if [[ "${{ inputs.publish_npm }}" == "true" ]]; then
+            status="$(curl --silent --show-error --output /dev/null --write-out '%{http_code}' \
+              "https://registry.npmjs.org/trt-workspace-mcp/$RELEASE_VERSION")"
+            [[ "$status" == "404" ]] || { echo "npm version is already present or registry verification failed (HTTP $status)" >&2; exit 1; }
+          fi
+          if [[ "${{ inputs.publish_ghcr }}" == "true" ]]; then
+            printf '%s' "$GHCR_TOKEN" | docker login ghcr.io --username "$GITHUB_ACTOR" --password-stdin
+            repository="${GITHUB_REPOSITORY,,}"
+            auth_config="$RUNNER_TEMP/ghcr-auth.curl"
+            token_config="$RUNNER_TEMP/ghcr-bearer.curl"
+            cleanup_registry_auth() {
+              rm -f "$auth_config" "$token_config"
+              docker logout ghcr.io >/dev/null 2>&1 || true
+            }
+            trap cleanup_registry_auth EXIT
+            printf 'user = "%s:%s"\n' "$GITHUB_ACTOR" "$GHCR_TOKEN" > "$auth_config"
+            chmod 0600 "$auth_config"
+            registry_token="$(curl --fail --silent --show-error --config "$auth_config" --get \
+              --data-urlencode "scope=repository:$repository:pull" \
+              --data-urlencode 'service=ghcr.io' https://ghcr.io/token | jq -er '.token // .access_token')"
+            printf 'header = "Authorization: Bearer %s"\n' "$registry_token" > "$token_config"
+            printf 'header = "Accept: application/vnd.oci.image.index.v1+json, application/vnd.docker.distribution.manifest.v2+json"\n' >> "$token_config"
+            chmod 0600 "$token_config"
+            for tag in "$GITHUB_SHA" "v$RELEASE_VERSION"; do
+              status="$(curl --silent --show-error --output /dev/null --write-out '%{http_code}' \
+                --config "$token_config" \
+                "https://ghcr.io/v2/$repository/manifests/$tag")"
+              [[ "$status" == "404" ]] || { echo "GHCR immutable tag $tag already exists or registry verification failed (HTTP $status)" >&2; exit 1; }
+            done
+          fi
+      - name: Publish npm package only after explicit workflow approval
+        if: ${{ github.event_name == 'workflow_dispatch' && inputs.publish_npm }}
+        run: npm publish --provenance --access public
+      - name: Prepare GHCR tags
+        if: ${{ github.event_name == 'workflow_dispatch' && inputs.publish_ghcr }}
+        id: ghcr-tags
+        run: |
+          set -euo pipefail
+          version="$RELEASE_VERSION"
+          image="ghcr.io/${GITHUB_REPOSITORY,,}"
+          {
+            echo "tags<<EOF"
+            printf '%s\n' "$image:$GITHUB_SHA" "$image:v$version"
+            if [[ "$version" != *-* ]]; then
+              major="${version%%.*}"
+              remainder="${version#*.}"
+              minor="${remainder%%.*}"
+              printf '%s\n' "$image:$major" "$image:$major.$minor"
+              if [[ "${{ inputs.publish_latest }}" == "true" ]]; then echo "$image:latest"; fi
+            elif [[ "${{ inputs.publish_latest }}" == "true" ]]; then
+              echo "latest cannot point to a prerelease." >&2
+              exit 1
+            fi
+            echo EOF
+          } >> "$GITHUB_OUTPUT"
+      - name: Authenticate GHCR publisher
+        if: ${{ github.event_name == 'workflow_dispatch' && inputs.publish_ghcr }}
+        uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+      - name: Publish GHCR with SBOM and provenance
+        if: ${{ github.event_name == 'workflow_dispatch' && inputs.publish_ghcr }}
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          push: true
+          tags: ${{ steps.ghcr-tags.outputs.tags }}
+          sbom: true
+          provenance: mode=max
+      - name: Summarize validation and release results
+        if: always()
+        run: |
+          {
+            echo "## TRT Workspace MCP version $RELEASE_VERSION"
+            echo "- Tag validation and checks: ${{ job.status }}"
+            echo "- npm publication requested: ${{ inputs.publish_npm || false }}"
+            echo "- GHCR publication requested: ${{ inputs.publish_ghcr || false }}"
+            echo "- Automatic tag pushes validate only; publication requires a manual dispatch on the same annotated tag with the corresponding explicit input enabled."
+          } >> "$GITHUB_STEP_SUMMARY"

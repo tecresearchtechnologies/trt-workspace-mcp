@@ -1,0 +1,255 @@
+name: Deploy TRT Workspace MCP to one VPS
+
+on:
+  workflow_dispatch: {}
+
+permissions:
+  contents: read
+
+concurrency:
+  group: trt-workspace-mcp-production
+  cancel-in-progress: false
+
+jobs:
+  verify-production-approval:
+    if: github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      administration: read
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+      - name: Require configured production reviewers
+        env:
+          GITHUB_API_URL: ${{ github.api_url }}
+          GITHUB_REPOSITORY: ${{ github.repository }}
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          DEPLOY_TARGET: production
+        run: node scripts/check-environment-reviewers.js
+
+  build-and-scan:
+    if: github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    outputs:
+      image: ${{ steps.image.outputs.image }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+          cache: npm
+      - run: npm ci
+      - run: npm run typecheck
+      - run: npm run lint
+      - run: npm test
+      - run: npm run build
+      - run: npm audit
+      - name: Set immutable commit image tag
+        id: image
+        shell: bash
+        run: |
+          set -euo pipefail
+          image="ghcr.io/${GITHUB_REPOSITORY,,}:${GITHUB_SHA}"
+          echo "image=$image" >> "$GITHUB_OUTPUT"
+      - uses: docker/setup-buildx-action@v3
+      - name: Build Docker image
+        run: docker build --pull --tag "${{ steps.image.outputs.image }}" .
+      - name: Scan Docker image
+        uses: aquasecurity/trivy-action@0.28.0
+        with:
+          image-ref: ${{ steps.image.outputs.image }}
+          format: table
+          exit-code: "1"
+          ignore-unfixed: true
+          vuln-type: os,library
+          severity: CRITICAL,HIGH
+      - name: Save the tested image for the approved deployment job
+        env:
+          IMAGE: ${{ steps.image.outputs.image }}
+        run: |
+          set -euo pipefail
+          docker save "$IMAGE" --output "$RUNNER_TEMP/trt-workspace-mcp-image.tar"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: tested-container-image
+          path: ${{ runner.temp }}/trt-workspace-mcp-image.tar
+          if-no-files-found: error
+          retention-days: 1
+
+  deploy:
+    if: github.ref == 'refs/heads/main'
+    needs: [verify-production-approval, build-and-scan]
+    runs-on: ubuntu-latest
+    environment: production
+    permissions:
+      contents: read
+      packages: write
+    steps:
+      - uses: actions/checkout@v4
+      - uses: docker/setup-buildx-action@v3
+      - uses: actions/download-artifact@v4
+        with:
+          name: tested-container-image
+          path: ${{ runner.temp }}
+      - name: Load and publish only the scanned image after Environment approval
+        id: push
+        env:
+          IMAGE: ${{ needs.build-and-scan.outputs.image }}
+          GHCR_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+          docker load --input "$RUNNER_TEMP/trt-workspace-mcp-image.tar"
+          printf '%s' "$GHCR_TOKEN" | docker login ghcr.io --username "$GITHUB_ACTOR" --password-stdin
+          docker push "$IMAGE" >/dev/null
+          digest="$(docker buildx imagetools inspect --format '{{.Manifest.Digest}}' "$IMAGE")"
+          [[ "$digest" =~ ^sha256:[a-f0-9]{64}$ ]]
+          echo "image_ref=${IMAGE%:*}@$digest" >> "$GITHUB_OUTPUT"
+          docker logout ghcr.io >/dev/null
+      - name: Validate configuration and prepare secure SSH files
+        id: prepare
+        shell: bash
+        env:
+          VPS_HOST: ${{ secrets.VPS_HOST }}
+          VPS_USERNAME: ${{ secrets.VPS_USERNAME }}
+          VPS_PORT: ${{ secrets.VPS_PORT }}
+          VPS_SSH_PRIVATE_KEY: ${{ secrets.VPS_SSH_PRIVATE_KEY }}
+          VPS_KNOWN_HOSTS: ${{ secrets.VPS_KNOWN_HOSTS }}
+          APP_ENV_FILE: ${{ secrets.APP_ENV_FILE }}
+          APP_DOMAIN: ${{ secrets.APP_DOMAIN }}
+          GHCR_TOKEN: ${{ secrets.GHCR_TOKEN }}
+        run: |
+          set -euo pipefail
+          [[ "$VPS_HOST" =~ ^[A-Za-z0-9.:-]+$ ]]
+          [[ "$VPS_USERNAME" =~ ^[A-Za-z0-9_.-]+$ ]]
+          [[ "$VPS_PORT" =~ ^[0-9]{1,5}$ ]] && (( VPS_PORT >= 1 && VPS_PORT <= 65535 ))
+          [[ "$APP_DOMAIN" =~ ^([A-Za-z0-9]([A-Za-z0-9-]{0,61}[A-Za-z0-9])?\.)+[A-Za-z]{2,63}$ ]]
+          test -n "$VPS_SSH_PRIVATE_KEY" && test -n "$VPS_KNOWN_HOSTS" && test -n "$APP_ENV_FILE"
+          [[ ${#APP_ENV_FILE} -le 65536 ]]
+          release_id="${GITHUB_SHA}-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}"
+          dir="$(mktemp -d "$RUNNER_TEMP/trt-deploy.XXXXXX")"
+          chmod 0700 "$dir"
+          printf '%s\n' "$VPS_SSH_PRIVATE_KEY" > "$dir/id_ed25519"
+          printf '%s\n' "$VPS_KNOWN_HOSTS" > "$dir/known_hosts"
+          printf '%s' "$APP_ENV_FILE" > "$dir/application.env"
+          chmod 0600 "$dir/id_ed25519" "$dir/known_hosts" "$dir/application.env"
+          if [[ "$VPS_PORT" == 22 ]]; then host_entry="$VPS_HOST"; else host_entry="[$VPS_HOST]:$VPS_PORT"; fi
+          ssh-keygen -F "$host_entry" -f "$dir/known_hosts" >/dev/null || {
+            echo "VPS_KNOWN_HOSTS has no pinned key for the configured host and port." >&2
+            exit 1
+          }
+          node scripts/validate-production-env.js "$dir/application.env"
+          {
+            echo "dir=$dir"
+            echo "release_id=$release_id"
+            echo "host_entry=$host_entry"
+          } >> "$GITHUB_OUTPUT"
+      - name: Verify pinned SSH identity and VPS prerequisites
+        shell: bash
+        env:
+          VPS_HOST: ${{ secrets.VPS_HOST }}
+          VPS_USERNAME: ${{ secrets.VPS_USERNAME }}
+          VPS_PORT: ${{ secrets.VPS_PORT }}
+          SSH_DIR: ${{ steps.prepare.outputs.dir }}
+        run: |
+          set -euo pipefail
+          ssh -i "$SSH_DIR/id_ed25519" -p "$VPS_PORT" \
+            -o BatchMode=yes -o IdentitiesOnly=yes -o StrictHostKeyChecking=yes \
+            -o GlobalKnownHostsFile=/dev/null -o "UserKnownHostsFile=$SSH_DIR/known_hosts" \
+            "$VPS_USERNAME@$VPS_HOST" 'sudo bash -s' <<'REMOTE'
+          set -euo pipefail
+          command -v docker >/dev/null
+          docker compose version >/dev/null
+          test -x /usr/local/sbin/trt-workspace-mcp-deploy-docker
+          test -x /usr/local/sbin/trt-workspace-mcp-rollback-docker
+          test -d "$HOME/.local/share/trt-workspace-mcp"
+          REMOTE
+      - name: Transfer protected configuration and Compose files
+        shell: bash
+        env:
+          VPS_HOST: ${{ secrets.VPS_HOST }}
+          VPS_USERNAME: ${{ secrets.VPS_USERNAME }}
+          VPS_PORT: ${{ secrets.VPS_PORT }}
+          SSH_DIR: ${{ steps.prepare.outputs.dir }}
+          RELEASE_ID: ${{ steps.prepare.outputs.release_id }}
+        run: |
+          set -euo pipefail
+          remote="/tmp/trt-workspace-mcp-${RELEASE_ID}"
+          ssh_args=(-i "$SSH_DIR/id_ed25519" -p "$VPS_PORT" -o BatchMode=yes -o IdentitiesOnly=yes
+            -o StrictHostKeyChecking=yes -o GlobalKnownHostsFile=/dev/null
+            -o "UserKnownHostsFile=$SSH_DIR/known_hosts")
+          cleanup_on_failure() {
+            status=$?
+            if (( status != 0 )); then
+              ssh "${ssh_args[@]}" "$VPS_USERNAME@$VPS_HOST" \
+                "rm -f '${remote}.compose.yaml' '${remote}.env' '${remote}.nginx.conf'" || true
+              rm -rf -- "$SSH_DIR"
+            fi
+            exit "$status"
+          }
+          trap cleanup_on_failure EXIT
+          scp -P "$VPS_PORT" -i "$SSH_DIR/id_ed25519" \
+            -o BatchMode=yes -o IdentitiesOnly=yes -o StrictHostKeyChecking=yes \
+            -o GlobalKnownHostsFile=/dev/null -o "UserKnownHostsFile=$SSH_DIR/known_hosts" \
+            -p compose.yaml "$VPS_USERNAME@$VPS_HOST:${remote}.compose.yaml"
+          scp -P "$VPS_PORT" -i "$SSH_DIR/id_ed25519" \
+            -o BatchMode=yes -o IdentitiesOnly=yes -o StrictHostKeyChecking=yes \
+            -o GlobalKnownHostsFile=/dev/null -o "UserKnownHostsFile=$SSH_DIR/known_hosts" \
+            -p deploy/nginx-trt-workspace-mcp.conf "$VPS_USERNAME@$VPS_HOST:${remote}.nginx.conf"
+          scp -P "$VPS_PORT" -i "$SSH_DIR/id_ed25519" \
+            -o BatchMode=yes -o IdentitiesOnly=yes -o StrictHostKeyChecking=yes \
+            -o GlobalKnownHostsFile=/dev/null -o "UserKnownHostsFile=$SSH_DIR/known_hosts" \
+            -p "$SSH_DIR/application.env" "$VPS_USERNAME@$VPS_HOST:${remote}.env"
+      - name: Pull immutable image, deploy, and verify public HTTPS
+        shell: bash
+        env:
+          VPS_HOST: ${{ secrets.VPS_HOST }}
+          VPS_USERNAME: ${{ secrets.VPS_USERNAME }}
+          VPS_PORT: ${{ secrets.VPS_PORT }}
+          SSH_DIR: ${{ steps.prepare.outputs.dir }}
+          RELEASE_ID: ${{ steps.prepare.outputs.release_id }}
+          IMAGE_REF: ${{ steps.push.outputs.image_ref }}
+          APP_DOMAIN: ${{ secrets.APP_DOMAIN }}
+          GHCR_TOKEN: ${{ secrets.GHCR_TOKEN }}
+        run: |
+          set -euo pipefail
+          remote="/tmp/trt-workspace-mcp-${RELEASE_ID}"
+          docker_config="/tmp/trt-workspace-mcp-ghcr-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}"
+          ssh_base=(-i "$SSH_DIR/id_ed25519" -p "$VPS_PORT" -o BatchMode=yes -o IdentitiesOnly=yes
+            -o StrictHostKeyChecking=yes -o GlobalKnownHostsFile=/dev/null
+            -o "UserKnownHostsFile=$SSH_DIR/known_hosts")
+          cleanup() {
+            if [[ -n "$GHCR_TOKEN" ]]; then
+              ssh "${ssh_base[@]}" "$VPS_USERNAME@$VPS_HOST" \
+                "sudo env DOCKER_CONFIG='$docker_config' docker logout ghcr.io >/dev/null 2>&1 || true; sudo rm -f '$docker_config/config.json'; sudo rmdir '$docker_config' 2>/dev/null || true" || true
+            fi
+            rm -rf -- "$SSH_DIR"
+          }
+          trap cleanup EXIT
+          docker_prefix=""
+          if [[ -n "$GHCR_TOKEN" ]]; then
+            ssh "${ssh_base[@]}" "$VPS_USERNAME@$VPS_HOST" "sudo install -d -m 0700 '$docker_config'"
+            printf '%s' "$GHCR_TOKEN" | ssh "${ssh_base[@]}" "$VPS_USERNAME@$VPS_HOST" \
+              "sudo env DOCKER_CONFIG='$docker_config' docker login ghcr.io --username '$GITHUB_ACTOR' --password-stdin" >/dev/null
+            docker_prefix="env DOCKER_CONFIG='$docker_config' "
+          fi
+          remote_deploy="sudo ${docker_prefix}/usr/local/sbin/trt-workspace-mcp-deploy-docker '$IMAGE_REF' '$RELEASE_ID' '${remote}.compose.yaml' '${remote}.env' '$APP_DOMAIN' '${remote}.nginx.conf'"
+          ssh "${ssh_base[@]}" "$VPS_USERNAME@$VPS_HOST" \
+            "$remote_deploy"
+          if ! curl --fail --silent --show-error --max-time 15 "https://${APP_DOMAIN}/healthz" >/dev/null; then
+            echo "Public HTTPS health check failed; requesting rollback." >&2
+            ssh "${ssh_base[@]}" "$VPS_USERNAME@$VPS_HOST" \
+              "sudo ${docker_prefix}/usr/local/sbin/trt-workspace-mcp-rollback-docker"
+            exit 1
+          fi
+          {
+            echo "## Production deployment"
+            echo "- Environment: \`production\`"
+            echo "- Commit: \`${GITHUB_SHA}\`"
+            echo "- Image: \`${IMAGE_REF}\`"
+            echo "- Public HTTPS health: passed"
+          } >> "$GITHUB_STEP_SUMMARY"

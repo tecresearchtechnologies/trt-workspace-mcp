@@ -1,9 +1,7 @@
-# Multi-VPS deployment
+# One VPS per repository
 
-The workflow `.github/workflows/deploy-vps.yml` supports `vps-1`, `vps-2`, and `vps-3`; one target is selected per manual run. Create GitHub Environments with those exact names and configure required reviewers for production. The workflow only deploys `main`.
+The deployment workflow in this repository targets exactly one VPS, configured by its `production` Environment Secrets. It has no matrix or multi-target selector.
 
-In each Environment, store `VPS_HOST`, `VPS_USER`, `VPS_SSH_KEY`, and `VPS_KNOWN_HOSTS` as secrets. Put `VPS_PORT` and public `HEALTH_URL` in environment variables. Host fingerprints must be obtained and verified out-of-band. Use a dedicated deploy account with a restricted sudo rule to only the deployment helper.
+To deploy to another VPS, clone or fork the repository and configure that repository's own `production` Environment, required reviewers, Secrets, DNS, TLS certificate, and host bootstrap. Do not place multiple VPS credentials in one workflow run.
 
-Keep `/etc/trt-workspace-mcp.env`, workspace roots, GitHub tokens, TLS material, and host-specific configuration on each VPS. The release artifact contains compiled app files and package metadata only. Deployments use commit SHA/run ID/attempt release IDs, check health, report the result, and retain previous releases for rollback.
-
-No databases, volumes, user files, or unrelated services are removed. A target's required reviewer approval must complete before deployment begins. Do not bypass GitHub Environment protection.
+See [Docker deployment](DEPLOYMENT.md) for the exact requirements and safety boundaries.

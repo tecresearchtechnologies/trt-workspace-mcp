@@ -1,102 +1,40 @@
 # TRT Workspace MCP
 
-TRT Workspace MCP is a TypeScript MCP server that combines confined workspace file access, Git operations, and GitHub REST API tools behind one server. It supports local MCP stdio and a single-principal, bearer-authenticated Streamable HTTP endpoint. It defaults to read-only behavior.
+Developed by **Brijesh Nishad | Full Stack Engineer**.
 
-## Status
+TRT Workspace MCP is a TypeScript MCP server for confined filesystem, Git, and GitHub operations. npm, source checkout, and Docker use the same `dist/` implementation and policy checks. Local clients use MCP stdio; remote clients use bearer-authenticated Streamable HTTP. All mutation permissions are off by default.
 
-Implemented: filesystem access controls and tools; Git tools; GitHub repository, file, pull request, issue, workflow-run, release, and tag operations; local stdio; HTTP health/authentication; guarded writes; deployment assets; and automated tests. The GitHub API integration is native REST calls to GitHub's documented API; it does not embed or copy code from the upstream GitHub MCP server.
+## Installation choices
 
-Not implemented: multi-user identity and per-user authorization, OAuth login, pull-request merge, automatic marketplace registration, and production deployment. HTTP mode is only appropriate for a single trusted principal behind a TLS reverse proxy. See [SECURITY.md](SECURITY.md).
+See [Installation](docs/INSTALLATION.md) for setup, updates, troubleshooting, and uninstall instructions for each method.
 
-## Architecture and upstreams
+- **npm/npx:** available after a versioned package is published and verified. This repository has not been published to npm; do not assume `npx trt-workspace-mcp` can currently download it.
+- **GitHub clone:** `git clone https://github.com/<repository-owner>/trt-workspace-mcp.git`, `npm ci`, `npm run setup`, `npm run build`, `npm start`. Docker is not required.
+- **Docker:** use `docker run -i` for local stdio clients or Docker Compose for authenticated remote HTTP. Remote Compose publishes only on loopback.
 
-See [ARCHITECTURE.md](ARCHITECTURE.md) for module boundaries and upstream review. The maintained Filesystem server is `modelcontextprotocol/servers/src/filesystem` (npm package `@modelcontextprotocol/server-filesystem`); its current package requires Node.js 24+ and its distributed license file includes the project's MIT/Apache-2.0 transition terms. The maintained Git server is `modelcontextprotocol/servers/src/git`, a Python package (`mcp-server-git`, Python 3.11+, MIT), not a current Node package. GitHub's maintained official server is `github/github-mcp-server`, written in Go and MIT licensed. No upstream implementation code is copied here; this project uses the official TypeScript MCP SDK and GitHub REST API. Licenses and upstream status can change; consult the upstream license files before redistributing any upstream code.
+Node.js 24+ and npm are required for npm/clone installation; Git is required for Git tools. The setup command asks for existing workspace directories, validates them, and writes a private `.env` with writes disabled by default. It does not grant access to the whole filesystem. Configure multiple roots as comma-separated absolute paths; paths containing commas are not supported.
 
-## Requirements and installation
+## Client connection
 
-- Node.js 22 or later (supported LTS) and npm.
-- Git for Git tools.
-- A GitHub token only for GitHub tools. Use a fine-grained token restricted to the required repositories and minimum contents, pull-request, issue, Actions, and metadata permissions. Repository creation needs account/organization permissions and is intentionally unavailable with a read-only token.
+For VS Code Copilot, use its current MCP configuration UI or native Copilot `mcp-config.json`; GitHub Copilot CLI uses `mcp-config.json` or trusted workspace `.mcp.json` with `mcpServers`. Current examples are in [Client configuration](docs/CLIENT-CONFIGURATION.md). A local stdio process only exposes directories authorized on the machine running that process.
 
-```sh
-npm ci
-npm run build
-```
+ChatGPT custom MCP connections require a remotely reachable HTTPS Streamable HTTP endpoint and an eligible ChatGPT plan/workspace. A local stdio server is not available to ChatGPT's cloud service. The server currently supports a single bearer-authenticated principal; OAuth and multi-user identity are not implemented. See [Remote setup](docs/REMOTE-SETUP.md).
 
-Copy `.env.example` to `.env` for local use and set `TRT_WORKSPACE_ROOTS` to comma-separated absolute directories. Keep `.env` private; it is ignored by Git. Run `npm start` after building.
+## Security and permissions
 
-## Local stdio connection
+Filesystem and Git roots are explicit allowlists. Separate per-root write/mutation/push allowlists let multiple workspaces retain different permissions. Symlink escapes and path traversal are rejected. Git commands use argument arrays, run only in authorized repositories, and avoid staging files implicitly. The remote endpoint requires bearer authentication, validates provided origins, caps request size, and defaults to loopback binding. Docker further mounts workspaces read-only and runs as a non-root UID.
 
-Configure a compatible MCP client with a process entry similar to the following (use absolute paths):
+Mutating tools require both a server-side permission flag, a per-root allowlist where applicable, and an `approved: true` argument on that call. Do not enable permissions unless the client shows an effective user-confirmation prompt. See [Permissions](docs/PERMISSIONS.md) and [Security](SECURITY.md).
 
-```json
-{
-  "mcpServers": {
-    "trt-workspace": {
-      "command": "node",
-      "args": ["/absolute/path/trt-workspace-mcp/dist/index.js"],
-      "env": {
-        "TRT_TRANSPORT": "stdio",
-        "TRT_WORKSPACE_ROOTS": "/home/me/project,/home/me/notes",
-        "TRT_GIT_ROOTS": "/home/me/project",
-        "TRT_ENABLE_WORKSPACE_WRITES": "false",
-        "TRT_ENABLE_GIT_MUTATIONS": "false",
-        "TRT_ENABLE_GIT_PUSH": "false",
-        "TRT_ENABLE_GITHUB_WRITES": "false"
-      }
-    }
-  }
-}
-```
+GitHub tools use the GitHub REST API and the optional `GITHUB_TOKEN`; no token is stored in source or logged. Use a fine-grained token with only the repositories and permissions required. The opt-in live integration test is read-only; write tests remain disabled.
 
-GitHub Copilot and other MCP clients use client-specific configuration locations and feature support. For Copilot, use its MCP server configuration UI/file and the stdio command above; do not assume every client supports every MCP capability. This repository does not publish or register the server in the ChatGPT marketplace. Client registration and marketplace submission are separate processes.
+## Remote deployment
 
-## Remote Streamable HTTP
+The only VPS deployment workflow is `.github/workflows/deploy.yml`. It is manually triggered, targets one VPS from Secrets, uses the `production` GitHub Environment, builds and scans the commit-tagged container, deploys its digest, and rolls back on failed health checks. It refuses to proceed if the environment has no required reviewers. No VPS was accessed or deployed during implementation; GitHub Environment reviewers must still be configured and verified by an authorized repository administrator.
 
-Set `TRT_TRANSPORT=http`, `TRT_HTTP_HOST=127.0.0.1`, a unique `TRT_HTTP_BEARER_TOKEN` of at least 32 characters, and `TRT_HTTP_ALLOWED_ORIGINS` to a comma-separated allowlist of browser origins. Requests with an `Origin` header are denied unless it is listed; non-browser clients may omit it. The server requires `Content-Length` and limits MCP requests to 1 MiB. `/healthz` returns a minimal unauthenticated health response; `/mcp` requires bearer authentication.
+Read [Docker/VPS deployment](docs/DEPLOYMENT.md) and [deployment scripts](deploy/README.md) for the exact secret checklist, TLS/DNS requirements, and rollback procedure. The workflow does not change DNS, firewall, branch protection, or host Nginx unless a manually approved deployment is run.
 
-Use Nginx with TLS in front of loopback HTTP; see [deploy/nginx-trt-workspace-mcp.conf](deploy/nginx-trt-workspace-mcp.conf). Never expose the Node listener directly to the Internet. This bearer-token mode is not a multi-tenant identity system. Do not share it among untrusted users.
-
-## Configuration and permissions
-
-| Variable | Default | Meaning |
-|---|---|---|
-| `TRT_TRANSPORT` | `stdio` | `stdio` or `http` |
-| `TRT_WORKSPACE_ROOTS` | current directory | Comma-separated filesystem roots |
-| `TRT_GIT_ROOTS` | workspace roots | Comma-separated allowed Git roots |
-| `TRT_MAX_FILE_BYTES` | `1048576` | Maximum read/write file size |
-| `TRT_ENABLE_WORKSPACE_WRITES` | `false` | Enables filesystem mutations |
-| `TRT_ENABLE_GIT_MUTATIONS` | `false` | Enables branch, stage, commit, fetch, and pull |
-| `TRT_ENABLE_GIT_PUSH` | `false` | Enables non-force Git pushes |
-| `TRT_ENABLE_GITHUB_WRITES` | `false` | Enables GitHub changes |
-| `TRT_HTTP_HOST` | `127.0.0.1` | HTTP binds to loopback only |
-| `TRT_HTTP_PORT` | `8787` | HTTP port |
-| `TRT_HTTP_BEARER_TOKEN` | unset | Required in HTTP mode; at least 32 characters |
-| `TRT_HTTP_ALLOWED_ORIGINS` | empty | Browser origins allowed to call MCP |
-| `GITHUB_TOKEN` | unset | GitHub API token, never logged |
-| `GITHUB_OWNER` | empty | Default owner for GitHub tools |
-
-Mutating tools require both the relevant server-side permission and an `approved: true` argument for that specific call. Clients should show and require user confirmation for these calls. Git commits only commit already-staged content; stage paths must be explicit. Pull is fast-forward-only and refuses a dirty worktree. Push has no force option. GitHub writes and workspace writes are disabled by default.
-
-## Tool catalogue
-
-**Filesystem (9):** `filesystem_list_directory`, `filesystem_read_file`, `filesystem_read_multiple_files`, `filesystem_write_file`, `filesystem_create_directory`, `filesystem_move`, `filesystem_search`, `filesystem_get_metadata`, `filesystem_edit_file`.
-
-**Git (15):** `git_status`, `git_diff`, `git_log`, `git_list_branches`, `git_create_branch`, `git_switch_branch`, `git_stage_files`, `git_unstage_files`, `git_staged_change_hash`, `git_commit`, `git_repository_info`, `git_changed_files`, `git_fetch`, `git_pull`, `git_push`.
-
-**GitHub (19):** `github_list_repositories`, `github_get_repository`, `github_create_repository`, `github_read_file`, `github_list_contents`, `github_get_commit`, `github_list_branches`, `github_write_file`, `github_create_branch`, `github_create_pull_request`, `github_get_pull_request`, `github_review_pull_request`, `github_list_issues`, `github_create_issue`, `github_update_issue`, `github_workflow_runs`, `github_workflow_logs`, `github_list_releases`, `github_list_tags`.
-
-Workflow log archives are size-limited during download/extraction. Git commits require a reviewed staged-diff SHA-256; pushes require an expected HEAD SHA. Pull-request merging is not exposed.
-
-See [docs/TOOLS.md](docs/TOOLS.md) for all parameters, outputs, required permissions, and common failures.
-
-Additional guides: [installation](docs/INSTALLATION.md), [local stdio](docs/LOCAL-SETUP.md), [remote HTTP](docs/REMOTE-SETUP.md), [GitHub](docs/GITHUB-INTEGRATION.md), [permissions](docs/PERMISSIONS.md), [Ubuntu deployment](docs/DEPLOYMENT.md), [multi-VPS](docs/MULTI-VPS.md), and [client configuration](docs/CLIENT-CONFIGURATION.md).
-
-## Multi-VPS deployment
-
-Read [deploy/README.md](deploy/README.md). Deployment is Docker-free, manual, and scoped to one named GitHub Environment per run (`vps-1`, `vps-2`, or `vps-3`). Configure required reviewers on each Environment, target-specific secrets, and a required production approval before use. The workflow only deploys `main`, uses a commit/run-specific immutable release directory, retains previous releases, performs health checks, and rolls back on failure. No deployment script was run as part of this implementation.
-
-## Development and troubleshooting
+## Development checks
 
 ```sh
 npm ci
@@ -104,14 +42,8 @@ npm run typecheck
 npm run lint
 npm test
 npm run build
+npm audit
 npm run validate:deploy
 ```
 
-- **A path is rejected:** use an absolute allowed root and ensure it exists; symlinks resolving outside an allowed root are rejected.
-- **Writes are rejected:** set the specific permission variable and have the client send `approved: true`; both gates are required.
-- **Git operations fail:** pass the repository directory (under `TRT_GIT_ROOTS`) and confirm it is a Git repository. Stage only explicit relative file paths.
-- **GitHub responds 401/403:** verify token validity, repository access, and fine-grained token permissions. The API status and request ID are surfaced without printing the token.
-- **HTTP returns 401/403/411/413:** check the bearer header, origin allowlist, and request body length/size. Nginx must forward `Authorization` and `Origin`.
-- **systemd cannot start Node:** verify `/usr/bin/node` is Node.js 22+ and `/etc/trt-workspace-mcp.env` is readable by the service group.
-
-Contributions: [CONTRIBUTING.md](CONTRIBUTING.md). Security reports: [SECURITY.md](SECURITY.md).
+`trt-workspace-mcp` starts the server; `trt-workspace-mcp setup`, `doctor`, and `--help` provide configuration and diagnostics. `npm start` also launches the compatible stdio entry point; set `TRT_TRANSPORT=http` only for an authenticated remote server. `npm run dev` watches the TypeScript source. This project is not automatically listed in any marketplace.

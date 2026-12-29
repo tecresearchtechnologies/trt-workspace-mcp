@@ -1,8 +1,48 @@
 {
-  "name":"trt-workspace-mcp","version":"1.0.0","private":false,"license":"MIT","type":"module","engines":{"node":">=22"},
-  "bin":{"trt-workspace-mcp":"dist/index.js"},
-  "files":["dist"],
-  "scripts":{"typecheck":"tsc --noEmit","lint":"eslint . --max-warnings 0","test":"npm run build && node --test","build":"tsc","start":"node dist/index.js","validate:deploy":"bash -n deploy/bootstrap-ubuntu.sh deploy/trt-workspace-mcp-deploy deploy/health-check.sh deploy/rollback.sh deploy/rollback-lib.sh deploy/check-env.sh && node scripts/validate-workflows.js && node --test test/deployment.test.js"},
-  "dependencies":{"@modelcontextprotocol/sdk":"^1.32.3","zod":"^4.6.7"},
-  "devDependencies":{"@eslint/js":"^10.0.1","@types/node":"^22.19.3","eslint":"^10.17.0","typescript":"^5.9.3","typescript-eslint":"^8.78.0","yaml":"^2.9.1"}
+  "name": "trt-workspace-mcp",
+  "version": "1.0.0",
+  "private": false,
+  "license": "MIT",
+  "author": "Brijesh Nishad | Full Stack Engineer",
+  "description": "A portable MCP server for confined workspace filesystem, Git, and GitHub operations.",
+  "type": "module",
+  "main": "dist/index.js",
+  "engines": {
+    "node": ">=24"
+  },
+  "bin": {
+    "trt-workspace-mcp": "dist/cli.js"
+  },
+  "files": [
+    "dist",
+    "scripts/setup.js"
+  ],
+  "publishConfig": {
+    "access": "public"
+  },
+  "scripts": {
+    "setup": "node scripts/setup.js",
+    "typecheck": "tsc --noEmit",
+    "lint": "eslint . --max-warnings 0",
+    "test": "npm run build && node --test --test-concurrency=1",
+    "test:github-live": "node --test test/github-live.test.js",
+    "build": "tsc",
+    "start": "node dist/index.js",
+    "dev": "tsx watch src/index.ts",
+    "validate:deploy": "bash -n deploy/bootstrap-ubuntu.sh deploy/deploy-docker.sh deploy/rollback-docker.sh deploy/docker-deploy-lib.sh deploy/health-check.sh deploy/check-env.sh && python3 -c \"import ast,pathlib; ast.parse(pathlib.Path('deploy/merge-env-file.py').read_text())\" && node scripts/validate-workflows.js && node scripts/validate-project-config.js && node --test test/deployment.test.js"
+  },
+  "dependencies": {
+    "@modelcontextprotocol/sdk": "^1.32.3",
+    "dotenv": "^18.0.10",
+    "zod": "^4.6.7"
+  },
+  "devDependencies": {
+    "@eslint/js": "^10.0.1",
+    "@types/node": "^24.0.0",
+    "eslint": "^10.17.0",
+    "tsx": "^4.23.16",
+    "typescript": "^5.9.3",
+    "typescript-eslint": "^8.78.0",
+    "yaml": "^2.9.1"
+  }
 }
