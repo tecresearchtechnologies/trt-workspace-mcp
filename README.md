@@ -8,7 +8,7 @@ TRT Workspace MCP is a TypeScript MCP server for confined filesystem, Git, and G
 
 See [Installation](docs/INSTALLATION.md) for setup, updates, troubleshooting, and uninstall instructions for each method.
 
-- **npm/npx:** available after a versioned package is published and verified. This repository has not been published to npm; do not assume `npx trt-workspace-mcp` can currently download it.
+- **npm/npx:** available after a versioned package is published and verified. This repository has not been published to npm; do not assume `npx @tecresearch/trt-workspace-mcp` can currently download it.
 - **GitHub clone:** `git clone https://github.com/<repository-owner>/trt-workspace-mcp.git`, `npm ci`, `npm run setup`, `npm run build`, `npm start`. Docker is not required.
 - **Docker:** use `docker run -i` for local stdio clients or Docker Compose for authenticated remote HTTP. Remote Compose publishes only on loopback.
 
