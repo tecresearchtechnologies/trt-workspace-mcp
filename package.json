@@ -1,6 +1,6 @@
 {
-  "name": "trt-workspace-mcp",
-  "version": "1.0.1",
+  "name": "@tecresearch/trt-workspace-mcp",
+  "version": "1.0.2",
   "private": false,
   "license": "MIT",
   "author": "Brijesh Nishad | Full Stack Engineer",
