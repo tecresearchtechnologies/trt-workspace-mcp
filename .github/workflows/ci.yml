@@ -13,22 +13,22 @@ jobs:
   build:
     runs-on: ubuntu-latest
     steps:
- - uses: actions/checkout@v4
- - uses: actions/setup-node@v4
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
         with:
           node-version: 24
           cache: npm
- - run: npm ci
- - run: npm run typecheck
- - run: npm run lint
- - run: npm test
- - run: npm run build
- - run: npm audit --audit-level=high
- - name: Validate publishable npm archive
+      - run: npm ci
+      - run: npm run typecheck
+      - run: npm run lint
+      - run: npm test
+      - run: npm run build
+      - run: npm audit --audit-level=high
+      - name: Validate publishable npm archive
         run: npm pack --dry-run
- - run: npm run validate:deploy
- - uses: docker/setup-buildx-action@v3
- - name: Validate production Compose configuration
+      - run: npm run validate:deploy
+      - uses: docker/setup-buildx-action@v3
+      - name: Validate production Compose configuration
         run: |
           set -euo pipefail
           env_file="$RUNNER_TEMP/trt-smoke.env"
