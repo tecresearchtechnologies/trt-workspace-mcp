@@ -140,7 +140,7 @@ jobs:
         run: |
           set -euo pipefail
           if [[ "${{ inputs.publish_npm }}" == "true" ]]; then
-            status="$(curl --silent --show-error --output /dev/null --write-out '%{http_code}' "https://registry.npmjs.org/@tecresearch%2ftrt-workspace-mcp/$RELEASE_VERSION")"
+            status="$(curl --silent --show-error --output /dev/null --write-out '%{http_code}' "https://registry.npmjs.org/@trt-services%2ftrt-workspace-mcp/$RELEASE_VERSION")"
             [[ "$status" == "404" ]] || { echo "npm version is already present or registry verification failed (HTTP $status)" >&2; exit 1; }
           fi
           if [[ "${{ inputs.publish_ghcr }}" == "true" ]]; then
