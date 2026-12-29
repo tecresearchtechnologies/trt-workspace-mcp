@@ -1,47 +1,107 @@
 import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { z } from "zod";
-import { execFile } from "node:child_process";
-import { promisify } from "node:util";
-import { promises as fs } from "node:fs";
-import path from "node:path";
-const execFileAsync=promisify(execFile);
-const roots=(process.env.TRT_WORKSPACE_ROOTS??process.cwd()).split(",").map(v=>path.resolve(v.trim())).filter(Boolean);
-const writesEnabled=process.env.TRT_ENABLE_WRITES==="true";
-function resolveSafe(input:string):string {
- const target=path.resolve(input.startsWith("/")?input:path.join(roots[0]??process.cwd(),input));
- if(!roots.some(root=>target===root||target.startsWith(root+path.sep))) throw new Error("Path is outside configured workspace roots");
- return target;
+import type { Config } from "./config.js";
+import { loadConfig } from "./config.js";
+import { audit } from "./audit.js";
+import { WorkspaceFilesystem } from "./filesystem.js";
+import { GitOperations } from "./git.js";
+import { GitHubApi } from "./github.js";
+import { requireApproval } from "./policy.js";
+
+function text(value: unknown) {
+  return { content: [{ type: "text" as const, text: typeof value === "string" ? value : JSON.stringify(value, null, 2) }] };
 }
-function result(value:unknown){return {content:[{type:"text" as const,text:typeof value==="string"?value:JSON.stringify(value,null,2)}]};}
-async function git(cwd:string,args:string[]):Promise‹string›{
- const safe=resolveSafe(cwd); const {stdout}=await execFileAsync("git",args,{cwd:safe,maxBuffer:2*1024*1024}); return stdout;
-}
-async function github(apiPath:string):Promise‹unknown›{
- const token=process.env.GITHUB_TOKEN;if(!token)throw new Error("GITHUB_TOKEN is not configured");
- const response=await fetch("https://api.github.com"+apiPath,{headers:{authorization:"Bearer "+token,accept:"application/vnd.github+json","x-github-api-version":"2022-11-28"}});
- if(!response.ok)throw new Error(`GitHub API ${response.status}: ${await response.text()}`);return response.json();
-}
-export function registerWorkspaceTools(server:McpServer):void {
- server.tool("workspace_roots","List configured filesystem workspace roots",{},async()=>result(roots));
- server.tool("fs_list","List entries within an allowed workspace",{path:z.string().default(".")},async({path:p})=>{
-  const entries=await fs.readdir(resolveSafe(p),{withFileTypes:true});return result(entries.map(e=>({name:e.name,type:e.isDirectory()?"directory":"file"})));
- });
- server.tool("fs_read","Read a UTF-8 file up to 1 MiB",{path:z.string()},async({path:p})=>{
-  const target=resolveSafe(p);const stat=await fs.stat(target);if(!stat.isFile()||stat.size>1048576)throw new Error("Only files up to 1 MiB can be read");return result(await fs.readFile(target,"utf8"));
- });
- server.tool("fs_write","Create/replace a UTF-8 file; disabled by default",{path:z.string(),content:z.string()},async({path:p,content})=>{
-  if(!writesEnabled)throw new Error("Writes disabled; set TRT_ENABLE_WRITES=true after reviewing security");const target=resolveSafe(p);await fs.mkdir(path.dirname(target),{recursive:true});await fs.writeFile(target,content,"utf8");return result({written:target,bytes:Buffer.byteLength(content)});
- });
- server.tool("git_status","Show repository status",{repo:z.string()},async({repo})=>result(await git(repo,["status","--short","--branch"])));
- server.tool("git_diff","Show git diff",{repo:z.string(),staged:z.boolean().default(false)},async({repo,staged})=>result(await git(repo,staged?["diff","--cached"]:["diff"])));
- server.tool("git_log","Show recent commits",{repo:z.string(),limit:z.number().int().min(1).max(50).default(10)},async({repo,limit})=>result(await git(repo,["log","-n",String(limit),"--oneline","--decorate"])));
- server.tool("git_commit","Commit all changes; disabled by default",{repo:z.string(),message:z.string().min(1)},async({repo,message})=>{
-  if(!writesEnabled)throw new Error("Git writes disabled; set TRT_ENABLE_WRITES=true");await git(repo,["add","-A"]);return result(await git(repo,["commit","-m",message]));
- });
- server.tool("github_repo_info","Get repository metadata",{owner:z.string().default(process.env.GITHUB_OWNER??""),repo:z.string()},async({owner,repo})=>{
-  if(!owner)throw new Error("Set GITHUB_OWNER or provide owner");return result(await github(`/repos/${encodeURIComponent(owner)}/${encodeURIComponent(repo)}`));
- });
- server.tool("github_list_repos","List repositories for configured owner",{owner:z.string().default(process.env.GITHUB_OWNER??"")},async({owner})=>{
-  if(!owner)throw new Error("Set GITHUB_OWNER");return result(await github(`/users/${encodeURIComponent(owner)}/repos?per_page=100&sort=updated`));
- });
+
+export function registerWorkspaceTools(server: McpServer, config: Config = loadConfig()): void {
+  const filesystem = new WorkspaceFilesystem(config);
+  const git = new GitOperations(config);
+  const github = new GitHubApi(config);
+  const approval = (approved: boolean, enabled: boolean, capability: string) => requireApproval(approved, enabled, capability);
+
+  server.tool("filesystem_list_directory", "List entries in a configured workspace directory; read-only.", { path: z.string().default(".") }, async ({ path }) => text(await filesystem.list(path)));
+  server.tool("filesystem_read_file", "Read a UTF-8 file inside a configured workspace, subject to the file-size limit; read-only.", { path: z.string() }, async ({ path }) => text(await filesystem.read(path)));
+  server.tool("filesystem_read_multiple_files", "Read several UTF-8 files inside configured workspaces; read-only.", { paths: z.array(z.string()).min(1).max(50) }, async ({ paths }) => text(await Promise.all(paths.map(async (file) => ({ path: file, content: await filesystem.read(file) })))));
+  server.tool("filesystem_write_file", "Create or replace a workspace file. Requires workspace-write policy and approved=true.", { path: z.string(), content: z.string(), approved: z.boolean() }, async ({ path, content, approved }) => {
+    approval(approved, config.workspaceWrites, "Workspace writes");
+    const bytes = await filesystem.write(path, content); audit("filesystem.write", { bytes }); return text({ written: true, bytes });
+  });
+  server.tool("filesystem_create_directory", "Create a directory in a configured workspace. Requires workspace-write policy and approved=true.", { path: z.string(), approved: z.boolean() }, async ({ path, approved }) => {
+    approval(approved, config.workspaceWrites, "Workspace writes"); await filesystem.createDirectory(path); audit("filesystem.mkdir"); return text({ created: true });
+  });
+  server.tool("filesystem_move", "Move or rename an item within configured workspaces without overwriting an existing destination. Requires workspace-write policy and approved=true.", { source: z.string(), destination: z.string(), approved: z.boolean() }, async ({ source, destination, approved }) => {
+    approval(approved, config.workspaceWrites, "Workspace writes"); await filesystem.move(source, destination); audit("filesystem.move"); return text({ moved: true });
+  });
+  server.tool("filesystem_search", "Search text contents under a workspace directory; symlinks are not traversed and scan/file-size limits are reported.", { path: z.string().default("."), query: z.string().min(1), max_results: z.number().int().min(1).max(500).default(100) }, async ({ path, query, max_results }) => text(await filesystem.search(path, query, max_results)));
+  server.tool("filesystem_get_metadata", "Get basic metadata for an item inside a configured workspace; read-only.", { path: z.string() }, async ({ path }) => text(await filesystem.metadata(path)));
+  server.tool("filesystem_edit_file", "Replace one exact, unique text occurrence in a workspace file. Requires workspace-write policy and approved=true.", { path: z.string(), old_text: z.string(), new_text: z.string(), approved: z.boolean() }, async ({ path, old_text, new_text, approved }) => {
+    approval(approved, config.workspaceWrites, "Workspace writes"); await filesystem.edit(path, old_text, new_text); audit("filesystem.edit"); return text({ edited: true });
+  });
+
+  server.tool("git_status", "Show status for a repository inside a configured Git root; read-only.", { repository: z.string() }, async ({ repository }) => text(await git.status(repository)));
+  server.tool("git_diff", "Show unstaged or staged diff for a configured repository; read-only.", { repository: z.string(), staged: z.boolean().default(false) }, async ({ repository, staged }) => text(await git.diff(repository, staged)));
+  server.tool("git_log", "Show recent commits for a configured repository; read-only.", { repository: z.string(), limit: z.number().int().min(1).max(100).default(10) }, async ({ repository, limit }) => text(await git.log(repository, limit)));
+  server.tool("git_list_branches", "List local and remote branches; read-only.", { repository: z.string() }, async ({ repository }) => text(await git.branches(repository)));
+  server.tool("git_create_branch", "Create a Git branch, optionally switching to it. Requires Git-mutation policy and approved=true.", { repository: z.string(), branch: z.string(), switch_to: z.boolean().default(false), approved: z.boolean() }, async ({ repository, branch, switch_to, approved }) => {
+    approval(approved, config.gitMutations, "Git mutations"); const result = await git.createBranch(repository, branch, switch_to); audit("git.create_branch"); return text(result);
+  });
+  server.tool("git_switch_branch", "Switch branches; Git refuses when local changes would be overwritten. Requires Git-mutation policy and approved=true.", { repository: z.string(), branch: z.string(), approved: z.boolean() }, async ({ repository, branch, approved }) => {
+    approval(approved, config.gitMutations, "Git mutations"); const result = await git.switchBranch(repository, branch); audit("git.switch_branch"); return text(result);
+  });
+  server.tool("git_stage_files", "Stage only the explicitly listed repository-relative files. Requires Git-mutation policy and approved=true.", { repository: z.string(), files: z.array(z.string()).min(1).max(100), approved: z.boolean() }, async ({ repository, files, approved }) => {
+    approval(approved, config.gitMutations, "Git mutations"); const result = await git.stage(repository, files); audit("git.stage", { count: files.length }); return text(result);
+  });
+  server.tool("git_unstage_files", "Unstage only the explicitly listed repository-relative paths; working-tree contents are retained. Requires Git-mutation policy and approved=true.", { repository: z.string(), files: z.array(z.string()).min(1).max(100), approved: z.boolean() }, async ({ repository, files, approved }) => {
+    approval(approved, config.gitMutations, "Git mutations"); const result = await git.unstage(repository, files); audit("git.unstage", { count: files.length }); return text(result);
+  });
+  server.tool("git_staged_change_hash", "Return the SHA-256 of the current staged diff. Review git_diff(staged=true) before authorizing a commit.", { repository: z.string() }, async ({ repository }) => text({ sha256: await git.stagedHash(repository) }));
+  server.tool("git_commit", "Commit staged changes only, and only if their reviewed diff hash still matches. Requires Git-mutation policy and approved=true.", { repository: z.string(), message: z.string().min(1), expected_staged_hash: z.string(), approved: z.boolean() }, async ({ repository, message, expected_staged_hash, approved }) => {
+    approval(approved, config.gitMutations, "Git mutations"); const result = await git.commit(repository, message, expected_staged_hash); audit("git.commit"); return text(result);
+  });
+  server.tool("git_repository_info", "Show repository root, current branch, HEAD, and remotes; read-only.", { repository: z.string() }, async ({ repository }) => text(JSON.parse(await git.info(repository))));
+  server.tool("git_changed_files", "Show files changed in the working tree and index; read-only.", { repository: z.string() }, async ({ repository }) => text(await git.changedFiles(repository)));
+  server.tool("git_fetch", "Fetch remote refs. Requires Git-mutation policy and approved=true.", { repository: z.string(), remote: z.string().default("origin"), approved: z.boolean() }, async ({ repository, remote, approved }) => {
+    approval(approved, config.gitMutations, "Git mutations"); const result = await git.fetch(repository, remote); audit("git.fetch"); return text(result);
+  });
+  server.tool("git_pull", "Fast-forward only and only when the working tree is clean. Requires Git-mutation policy and approved=true.", { repository: z.string(), remote: z.string().default("origin"), branch: z.string(), approved: z.boolean() }, async ({ repository, remote, branch, approved }) => {
+    approval(approved, config.gitMutations, "Git mutations"); const result = await git.pull(repository, remote, branch); audit("git.pull"); return text(result);
+  });
+  server.tool("git_push", "Push a named branch without force, only if HEAD still matches the reviewed SHA. Requires Git-push policy and approved=true.", { repository: z.string(), remote: z.string().default("origin"), branch: z.string(), expected_head: z.string(), approved: z.boolean() }, async ({ repository, remote, branch, expected_head, approved }) => {
+    approval(approved, config.gitPush, "Git pushes"); const result = await git.push(repository, remote, branch, expected_head); audit("git.push"); return text(result);
+  });
+
+  const owner = z.string().default(config.githubOwner);
+  const repo = z.string();
+  server.tool("github_list_repositories", "List repositories visible to the configured token, optionally scoped to an owner; read-only.", { owner }, async ({ owner }) => text(await github.listRepositories(owner)));
+  server.tool("github_get_repository", "Get repository metadata; read-only.", { owner, repository: repo }, async ({ owner, repository }) => text(await github.repository(owner, repository)));
+  server.tool("github_create_repository", "Create a repository for the authenticated user or an organization. Requires GitHub-write policy and approved=true.", { owner: z.string().default(""), name: z.string(), description: z.string().default(""), private: z.boolean().default(true), approved: z.boolean() }, async ({ owner, name, description, private: isPrivate, approved }) => {
+    approval(approved, config.githubWrites, "GitHub writes"); const result = await github.createRepository(name, description, isPrivate, owner); audit("github.create_repository"); return text(result);
+  });
+  server.tool("github_read_file", "Read repository file metadata/content response from GitHub; read-only.", { owner, repository: repo, path: z.string(), ref: z.string().optional() }, async ({ owner, repository, path, ref }) => text(await github.readFile(owner, repository, path, ref)));
+  server.tool("github_list_contents", "List files and directories at a repository path/ref; read-only.", { owner, repository: repo, path: z.string().default(""), ref: z.string().optional() }, async ({ owner, repository, path, ref }) => text(await github.contents(owner, repository, path, ref)));
+  server.tool("github_get_commit", "Get commit metadata, message, and file summary; read-only.", { owner, repository: repo, sha: z.string() }, async ({ owner, repository, sha }) => text(await github.commit(owner, repository, sha)));
+  server.tool("github_list_branches", "List repository branches; read-only.", { owner, repository: repo }, async ({ owner, repository }) => text(await github.branches(owner, repository)));
+  server.tool("github_write_file", "Create or update a GitHub file on a branch. Supply the current blob SHA when updating. Requires GitHub-write policy and approved=true.", { owner, repository: repo, path: z.string(), message: z.string().min(1), content: z.string(), branch: z.string(), sha: z.string().optional(), approved: z.boolean() }, async ({ owner, repository, path, message, content, branch, sha, approved }) => {
+    approval(approved, config.githubWrites, "GitHub writes"); const result = await github.writeFile(owner, repository, path, message, content, branch, sha); audit("github.write_file"); return text(result);
+  });
+  server.tool("github_create_branch", "Create a GitHub branch from an existing branch. Requires GitHub-write policy and approved=true.", { owner, repository: repo, branch: z.string(), from_branch: z.string().default("main"), approved: z.boolean() }, async ({ owner, repository, branch, from_branch, approved }) => {
+    approval(approved, config.githubWrites, "GitHub writes"); const result = await github.createBranch(owner, repository, branch, from_branch); audit("github.create_branch"); return text(result);
+  });
+  server.tool("github_create_pull_request", "Open a pull request. Requires GitHub-write policy and approved=true.", { owner, repository: repo, title: z.string(), head: z.string(), base: z.string(), body: z.string().default(""), approved: z.boolean() }, async ({ owner, repository, title, head, base, body, approved }) => {
+    approval(approved, config.githubWrites, "GitHub writes"); const result = await github.createPullRequest(owner, repository, title, head, base, body); audit("github.create_pull_request"); return text(result);
+  });
+  server.tool("github_get_pull_request", "Get pull request details; read-only.", { owner, repository: repo, number: z.number().int().positive() }, async ({ owner, repository, number }) => text(await github.pullRequest(owner, repository, number)));
+  server.tool("github_review_pull_request", "Submit a pull-request review. Requires GitHub-write policy and approved=true.", { owner, repository: repo, number: z.number().int().positive(), event: z.enum(["APPROVE", "COMMENT", "REQUEST_CHANGES"]), body: z.string().default(""), approved: z.boolean() }, async ({ owner, repository, number, event, body, approved }) => {
+    approval(approved, config.githubWrites, "GitHub writes"); const result = await github.reviewPullRequest(owner, repository, number, event, body); audit("github.review_pull_request"); return text(result);
+  });
+  server.tool("github_list_issues", "List repository issues by state; read-only.", { owner, repository: repo, state: z.enum(["open", "closed", "all"]).default("open") }, async ({ owner, repository, state }) => text(await github.issues(owner, repository, state)));
+  server.tool("github_create_issue", "Create a GitHub issue. Requires GitHub-write policy and approved=true.", { owner, repository: repo, title: z.string(), body: z.string().default(""), approved: z.boolean() }, async ({ owner, repository, title, body, approved }) => {
+    approval(approved, config.githubWrites, "GitHub writes"); const result = await github.createIssue(owner, repository, title, body); audit("github.create_issue"); return text(result);
+  });
+  server.tool("github_update_issue", "Update an issue title, body, or state. Requires GitHub-write policy and approved=true.", { owner, repository: repo, number: z.number().int().positive(), title: z.string().optional(), body: z.string().optional(), state: z.enum(["open", "closed"]).optional(), approved: z.boolean() }, async ({ owner, repository, number, title, body, state, approved }) => {
+    approval(approved, config.githubWrites, "GitHub writes"); const result = await github.updateIssue(owner, repository, number, title, body, state); audit("github.update_issue"); return text(result);
+  });
+  server.tool("github_workflow_runs", "List recent GitHub Actions workflow runs; read-only.", { owner, repository: repo }, async ({ owner, repository }) => text(await github.workflowRuns(owner, repository)));
+  server.tool("github_workflow_logs", "Read bounded text logs from a GitHub Actions run archive; the token must have GitHub Actions log-read permission.", { owner, repository: repo, run_id: z.number().int().positive() }, async ({ owner, repository, run_id }) => text(await github.workflowLogs(owner, repository, run_id)));
+  server.tool("github_list_releases", "List repository releases; read-only.", { owner, repository: repo }, async ({ owner, repository }) => text(await github.releases(owner, repository)));
+  server.tool("github_list_tags", "List repository tags; read-only.", { owner, repository: repo }, async ({ owner, repository }) => text(await github.tags(owner, repository)));
 }
