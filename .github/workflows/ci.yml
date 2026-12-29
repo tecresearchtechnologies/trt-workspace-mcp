@@ -40,9 +40,9 @@ jobs:
           TRT_MCP_ENV_FILE="$env_file" \
           TRT_WORKSPACE_HOST_PATH="$workspace" \
             docker compose --file compose.yaml config -q
-      - name: Build Docker image
+ - name: Build Docker image
         run: docker build --pull --tag "trt-workspace-mcp:${GITHUB_SHA}" .
-      - name: Scan Docker image
+ - name: Scan Docker image
         uses: aquasecurity/trivy-action@v0.36.0
         with:
           image-ref: trt-workspace-mcp:${{ github.sha }}
@@ -51,16 +51,16 @@ jobs:
           ignore-unfixed: true
           vuln-type: os,library
           severity: CRITICAL,HIGH
-      - name: Test container health, non-root startup, and secret handling
+ - name: Test container health, non-root startup, and secret handling
         run: bash scripts/docker-smoke-test.sh "trt-workspace-mcp:${GITHUB_SHA}"
-      - name: Generate source SBOM
+ - name: Generate source SBOM
         uses: anchore/sbom-action@v0
         with:
           path: .
           format: spdx-json
           output-file: ${{ runner.temp }}/trt-workspace-mcp-sbom.spdx.json
           upload-artifact: true
-      - name: Generate build provenance attestation
+ - name: Generate build provenance attestation
         uses: actions/attest-build-provenance@v2
         with:
           subject-path: ${{ runner.temp }}/trt-workspace-mcp-sbom.spdx.json
