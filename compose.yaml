@@ -1,6 +1,7 @@
 services:
   trt-workspace-mcp:
-    image: ${TRT_MCP_IMAGE:?Set TRT_MCP_IMAGE to an immutable GHCR image reference}
+    image: ${TRT_MCP_IMAGE:-ghcr.io/tecresearchtechnologies/trt-workspace-mcp:latest}
+    pull_policy: always
     container_name: trt-workspace-mcp
     init: true
     restart: unless-stopped

@@ -6,6 +6,9 @@ const compose = parse(composeText);
 const service = compose?.services?.["trt-workspace-mcp"];
 if (!service) throw new Error("Compose must define the TRT Workspace MCP service.");
 if (service.read_only !== true) throw new Error("The production Compose service must use a read-only root filesystem.");
+if (service.pull_policy !== "always" || service.image !== "${TRT_MCP_IMAGE:-ghcr.io/tecresearchtechnologies/trt-workspace-mcp:latest}") {
+  throw new Error("Compose must default to the GHCR latest tag and always pull the configured image.");
+}
 if (!service.ports?.some((port) => typeof port === "string" && port.startsWith("127.0.0.1:"))) {
   throw new Error("Compose must publish only on loopback.");
 }
