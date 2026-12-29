@@ -19,7 +19,7 @@ The package is **not yet verified as published to npm**. The manual release work
 After a version is published and verified:
 
 ```sh
-npm install --global trt-workspace-mcp@VERSION
+npm install --global @tecresearch/trt-workspace-mcp@VERSION
 trt-workspace-mcp setup
 trt-workspace-mcp doctor
 trt-workspace-mcp start
@@ -30,16 +30,16 @@ Run setup with the selected project as the current directory. It asks for worksp
 For one-off execution, from the selected project directory:
 
 ```sh
-npx --yes trt-workspace-mcp@VERSION setup
+npx --yes @tecresearch/trt-workspace-mcp@VERSION setup
 npx --yes trt-workspace-mcp@VERSION doctor
 npx --yes trt-workspace-mcp@VERSION
 ```
 
 Pin an exact reviewed version instead of using `latest`. The package setup command writes configuration in the current directory; it does not add npm dependencies to the workspace project.
 
-**Update:** rerun `npm install --global trt-workspace-mcp@NEW_VERSION`, or pin the new exact version in the npx command. Review release notes before updating.
+**Update:** rerun `npm install --global @tecresearch/trt-workspace-mcp@NEW_VERSION`, or pin the new exact version in the npx command. Review release notes before updating.
 
-**Uninstall:** `npm uninstall --global trt-workspace-mcp`. Remove the MCP client entry and, if no longer needed, review and delete the generated `.env` yourself. This does not remove workspace data.
+**Uninstall:** `npm uninstall --global @tecresearch/trt-workspace-mcp`. Remove the MCP client entry and, if no longer needed, review and delete the generated `.env` yourself. This does not remove workspace data.
 
 **Troubleshooting:** verify the exact package version is published, Node.js is 24+, the client uses the current-directory `.env` or `TRT_CONFIG_FILE`, and the selected roots still exist. Do not put GitHub or bearer tokens in client JSON.
 
