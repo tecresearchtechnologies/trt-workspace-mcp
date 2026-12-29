@@ -20,6 +20,8 @@ RUN groupadd --system --gid 10001 trt-mcp \
 COPY --from=production-dependencies --chown=10001:10001 /app/node_modules ./node_modules
 COPY --from=build --chown=10001:10001 /app/dist ./dist
 COPY --chown=10001:10001 package.json ./
+# npm is only needed during image builds; omit its bundled tar dependency from runtime.
+RUN rm -rf /usr/local/lib/node_modules/npm /usr/local/bin/npm /usr/local/bin/npx
 USER 10001:10001
 EXPOSE 8787
 STOPSIGNAL SIGTERM
